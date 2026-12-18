@@ -17,7 +17,7 @@ use input::Action;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
-pub use view::{Conn, Toast, Update, ViewState, render};
+pub use view::{Conn, STALE_AFTER, Toast, Update, ViewState, render};
 
 type SharedPeripheral = Arc<Mutex<Option<Peripheral>>>;
 
@@ -49,18 +49,43 @@ pub fn applied_text(s: Setting) -> String {
 
 /// Serve one live session: forward status pushes to the UI and carry out [`Command`]s.
 ///
-/// A write is confirmed when a later status push reports the new value. Returns the error that
-/// ended the session (the caller reconnects), or `Ok(())` when the UI has gone away.
+/// A write is confirmed when a later status push reports the new value. If the device sends no
+/// status for `stale_after`, the session is treated as dead ([`SessionError::Stale`]); this also
+/// covers a link that dropped without BlueZ reporting it. Returns the error that ended the
+/// session (the caller reconnects), or `Ok(())` when the UI has gone away.
 pub async fn run_connected<T: Transport>(
     session: &mut Session<T>,
     cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
     tx: &mpsc::UnboundedSender<Update>,
     confirm_timeout: Duration,
+    stale_after: Duration,
+) -> Result<(), SessionError> {
+    let mut pending: Vec<Pending> = Vec::new();
+    let result = serve(session, cmd_rx, tx, confirm_timeout, stale_after, &mut pending).await;
+    if result.is_err() {
+        // Writes still waiting for their read-back can never be confirmed on a dead session.
+        for p in pending {
+            let _ = tx.send(Update::Toast(Toast::err(format!(
+                "Not confirmed: {} (connection lost)",
+                p.setting.describe()
+            ))));
+        }
+    }
+    result
+}
+
+async fn serve<T: Transport>(
+    session: &mut Session<T>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
+    tx: &mpsc::UnboundedSender<Update>,
+    confirm_timeout: Duration,
+    stale_after: Duration,
+    pending: &mut Vec<Pending>,
 ) -> Result<(), SessionError> {
     let toast = |t: Toast| {
         let _ = tx.send(Update::Toast(t));
     };
-    let mut pending: Vec<Pending> = Vec::new();
+    let mut last_data = tokio::time::Instant::now();
 
     loop {
         let next_deadline = pending.iter().map(|p| p.deadline).min();
@@ -73,6 +98,7 @@ pub async fn run_connected<T: Transport>(
         tokio::select! {
             status = session.next_status() => {
                 let status = status?;
+                last_data = tokio::time::Instant::now();
                 pending.retain(|p| {
                     let done = p.setting.matches(&status);
                     if done {
@@ -95,6 +121,9 @@ pub async fn run_connected<T: Transport>(
                     session.write(&setting.to_config()).await?;
                     pending.push(Pending { setting, deadline: tokio::time::Instant::now() + confirm_timeout });
                 }
+            }
+            () = tokio::time::sleep_until(last_data + stale_after) => {
+                return Err(SessionError::Stale(stale_after.as_secs()));
             }
             () = timeout => {
                 let now = tokio::time::Instant::now();
@@ -161,7 +190,7 @@ async fn worker(
             while cmd_rx.try_recv().is_ok() {}
             send(Update::Conn(Conn::Connected));
             failures = 0;
-            run_connected(&mut session, &mut cmd_rx, &tx, settings.timeout).await
+            run_connected(&mut session, &mut cmd_rx, &tx, settings.timeout, STALE_AFTER).await
         }
         .await;
         ble::disconnect(&dev.peripheral).await;
@@ -335,7 +364,7 @@ mod tests {
         }
         let result = tokio::time::timeout(
             Duration::from_millis(400),
-            run_connected(&mut session, &mut crx, &utx, confirm),
+            run_connected(&mut session, &mut crx, &utx, confirm, Duration::from_secs(60)),
         )
         .await
         .ok();
@@ -454,6 +483,114 @@ mod tests {
     async fn closing_the_ui_ends_the_loop_cleanly() {
         let r = drive(WriteBehavior::Apply, &[], Duration::from_secs(1), true).await;
         assert!(matches!(r.result, Some(Ok(()))), "{:?}", r.result);
+    }
+
+    /// Like `drive`, but with a short stale window and an optional command sent after a delay.
+    async fn drive_stale(
+        behavior: WriteBehavior,
+        now: Option<Command>,
+        later: Option<(Duration, Command)>,
+        confirm: Duration,
+        stale_after: Duration,
+        outer: Duration,
+    ) -> Run {
+        let device = FakeDevice::new(SERIAL, USER, vec![props()])
+            .with_write_behavior(behavior)
+            .stay_open();
+        let (transport, log) = FakeTransport::new(device);
+        let mut session = Session::establish(transport, test_device(), SERIAL, USER, Duration::from_millis(500))
+            .await
+            .unwrap();
+        session.read_status(Duration::from_millis(30)).await.unwrap();
+
+        let (ctx, mut crx) = mpsc::unbounded_channel();
+        let (utx, mut urx) = mpsc::unbounded_channel();
+        if let Some(c) = now {
+            ctx.send(c).unwrap();
+        }
+        if let Some((delay, c)) = later {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = ctx.send(c);
+            });
+        }
+        let result = tokio::time::timeout(outer, run_connected(&mut session, &mut crx, &utx, confirm, stale_after))
+            .await
+            .ok();
+        let mut updates = Vec::new();
+        while let Ok(u) = urx.try_recv() {
+            updates.push(u);
+        }
+        drop(ctx);
+        Run { result, updates, log }
+    }
+
+    #[tokio::test]
+    async fn a_silent_device_is_declared_stale_so_the_worker_reconnects() {
+        let r = drive_stale(
+            WriteBehavior::Apply,
+            None,
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(150),
+            Duration::from_secs(2),
+        )
+        .await;
+        match r.result {
+            Some(Err(ref e @ SessionError::Stale(_))) => {
+                assert!(!e.is_permanent(), "a stale session must be retried");
+                assert!(e.to_string().starts_with("no data from the device"), "{e}");
+            }
+            other => panic!("expected Stale, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn status_updates_keep_the_session_from_going_stale() {
+        // stale_after 400 ms. Without activity the session ends at ~400 ms; a write at 250 ms makes
+        // the device push a status, which restarts the window (new deadline ~650 ms), so at 550 ms
+        // the session must still be running.
+        let outer = Duration::from_millis(550);
+        let stale = Duration::from_millis(400);
+        let confirm = Duration::from_secs(5);
+
+        let idle = drive_stale(WriteBehavior::Apply, None, None, confirm, stale, outer).await;
+        assert!(
+            matches!(idle.result, Some(Err(SessionError::Stale(_)))),
+            "{:?}",
+            idle.result
+        );
+
+        let later = Some((Duration::from_millis(250), Command::Apply(Setting::Dc12v(true))));
+        let active = drive_stale(WriteBehavior::Apply, None, later, confirm, stale, outer).await;
+        assert!(active.result.is_none(), "still running, got {:?}", active.result);
+        assert_eq!(active.toasts(), vec![Toast::ok("12V output set to on")]);
+    }
+
+    #[tokio::test]
+    async fn writes_waiting_for_confirmation_are_reported_when_the_session_dies() {
+        let r = drive_stale(
+            WriteBehavior::IgnoreAndStall,
+            Some(Command::Apply(Setting::Light(LedMode::Bright))),
+            None,
+            Duration::from_secs(5), // confirmation would only time out long after the session dies
+            Duration::from_millis(150),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(matches!(r.result, Some(Err(SessionError::Stale(_)))), "{:?}", r.result);
+        let t = r.toasts();
+        assert_eq!(t.len(), 1, "{t:?}");
+        assert!(!t[0].ok, "{t:?}");
+        assert_eq!(t[0].text, "Not confirmed: light -> bright (connection lost)");
+    }
+
+    #[test]
+    fn stale_threshold_is_shared_between_the_footer_and_the_reconnect() {
+        // The footer flags data as stale after the same time the worker gives up on the session.
+        assert_eq!(STALE_AFTER, view::STALE_AFTER);
+        assert!(STALE_AFTER >= Duration::from_secs(5), "too eager a watchdog would flap");
     }
 
     #[test]

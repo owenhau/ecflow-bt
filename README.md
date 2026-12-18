@@ -73,7 +73,11 @@ sent but the device did not report the change.
   net battery power.
 * **Details:** state, temperature, limits, port on/off, extra battery, light mode (when reported), error code.
 * **Power history:** input and output sparklines for the last 120 s (shown on terminals 30+ rows tall).
-* The footer shows how long ago the last update arrived and flags stale data. Layout adapts down to about 60x20; on
+* The footer shows how long ago the last update arrived and flags stale data. **If the device sends no status for 15 s
+  (including a link that dropped without Bluetooth noticing), the dashboard reconnects by itself**: the badge shows
+  "reconnecting in Ns: no data from the device for 15s", it scans and connects again with a growing delay (2 s, 4 s, …
+  up to 10 s), and the values refresh once the new session is up. A change that was still waiting for its confirmation is
+  reported as "Not confirmed: … (connection lost)". Layout adapts down to about 60x20; on
   small terminals the details panel is kept and the power-flow panel is dropped.
 * Time estimates the device reports as placeholders (0, or more than 72 h) are hidden rather than shown.
 
@@ -112,9 +116,13 @@ In the dashboard press **`s`** to open the Settings overlay:
 |---|---|
 | `↑` `↓` (or `k` `j`) | select a row |
 | `Enter` on **12V output** / **AC output** | toggle it immediately |
-| `Enter` on **light** | cycle off → dim → bright → sos → off |
+| `Enter` on **light** | open a menu of the four modes (see below) |
 | `Enter` on a **limit** | edit it: `←` `→` adjust by 1 (`Shift` by 5), or type digits; `Enter` applies, `Esc` cancels |
 | `Esc` / `s` | close the overlay (`q` or `Ctrl-C` quits) |
+
+The light menu lists **off, dim, bright and sos** with the mode the device has now marked `current`. `↑` `↓` (or `k` `j`)
+move the cursor, `Enter` applies the highlighted mode immediately and `Esc` closes the menu without changing anything. Any
+mode is one selection away; there is no need to step through the others.
 
 A toast in the footer reports the result ("Light set to dim", or "Not confirmed: …"). An invalid limit is refused with an
 inline message and stays in the editor. When there is no live session (scanning, reconnecting, advertisement only) the
@@ -176,8 +184,9 @@ Reading:
 Writing, lowest risk first (note your current values so you can restore them):
 
 7. `ecflow-bt set light dim`, then `bright`, then `off`. The light changes and each command prints `(confirmed)`.
-8. In `--tui`, press `s`, select **light** and press `Enter`. The light cycles, a green toast appears and the
-   Details panel's Light row follows.
+8. In `--tui`, press `s`, select **light** and press `Enter`. A menu opens with the cursor on the current mode. Pick
+   another mode (for example `sos`, straight from `off`) and press `Enter`: the light changes, a green toast appears and
+   the Details panel's Light row follows. `Esc` in the menu changes nothing.
 9. `ecflow-bt set discharge-limit 20`, then back to your value. In the TUI the `min` marker on the battery bar moves.
    Try `set discharge-limit 95` (above the charge limit): it must be refused with a message, exit 1, nothing written.
 10. In the TUI edit a limit (`Enter` on it, type a value, `Enter`). Try a conflicting value: it must show an inline error
@@ -187,6 +196,9 @@ Writing, lowest risk first (note your current values so you can restore them):
 13. A wrong `--user-id` makes `set` fail with exit code 1 and writes nothing.
 14. If any write ends with exit `3` (not confirmed), run `ecflow-bt -vv set …` and `ecflow-bt` again to see whether the
     device changed anyway; the raw packets can be inspected with `decode-packet`.
+15. Reconnect: with `--tui` running, switch the River 3 Plus off or carry it out of range. Within about 15 s the footer
+    flags the data as stale and the badge shows "reconnecting …". Switch it back on: the dashboard reconnects without a
+    restart and the values refresh.
 
 ## Tests
 

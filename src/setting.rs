@@ -208,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn light_mode_codes_and_cycle() {
+    fn light_mode_codes_and_menu_order() {
         for (m, c) in [
             (LedMode::Off, 0),
             (LedMode::Dim, 1),
@@ -219,9 +219,9 @@ mod tests {
             assert_eq!(m.code(), c);
             assert_eq!(LedMode::from_code(c), m);
         }
-        assert_eq!(LedMode::Off.next(), LedMode::Dim);
-        assert_eq!(LedMode::Sos.next(), LedMode::Off);
-        assert_eq!(LedMode::Unknown(7).next(), LedMode::Off);
+        let menu: Vec<String> = LedMode::ALL.iter().map(ToString::to_string).collect();
+        assert_eq!(menu, ["off", "dim", "bright", "sos"]);
+        assert!(LedMode::ALL.iter().enumerate().all(|(i, m)| m.code() as usize == i));
     }
 
     #[test]

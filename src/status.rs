@@ -131,15 +131,8 @@ impl LedMode {
         }
     }
 
-    /// Next mode in the cycle off -> dim -> bright -> sos -> off (unknown modes restart at off).
-    pub fn next(self) -> Self {
-        match self {
-            Self::Off => Self::Dim,
-            Self::Dim => Self::Bright,
-            Self::Bright => Self::Sos,
-            Self::Sos | Self::Unknown(_) => Self::Off,
-        }
-    }
+    /// The modes a user can choose, in menu order.
+    pub const ALL: [LedMode; 4] = [Self::Off, Self::Dim, Self::Bright, Self::Sos];
 }
 
 impl std::str::FromStr for LedMode {

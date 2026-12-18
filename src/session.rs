@@ -82,6 +82,9 @@ pub enum SessionError {
     Auth(#[from] AuthError),
     #[error("session lost: {UNDECRYPTABLE_LIMIT} consecutive frames could not be decoded")]
     SessionLost,
+    /// The link looks up but the device stopped sending status updates.
+    #[error("no data from the device for {0}s")]
+    Stale(u64),
 }
 
 impl SessionError {

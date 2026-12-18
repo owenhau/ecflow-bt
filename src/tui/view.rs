@@ -1,6 +1,6 @@
 //! Pure rendering: `ViewState` + clock -> widgets. No I/O, so it is testable with `TestBackend`.
 
-use super::input::{Mode, UiState};
+use super::input::{Menu, Mode, UiState};
 use crate::setting::SettingKind;
 use crate::status::{ChargeState, LedMode, LimitTimer, MAX_PLAUSIBLE_MINUTES, Source, Status};
 use chrono::{DateTime, Local};
@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 pub const HISTORY_LEN: usize = 120;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-const STALE_AFTER: Duration = Duration::from_secs(15);
+/// No status update for this long: the footer flags the data as stale and the worker reconnects.
+pub const STALE_AFTER: Duration = Duration::from_secs(15);
 const TOAST_TTL: Duration = Duration::from_secs(4);
 /// Minimum width for the power-flow and details panels to sit side by side.
 const SIDE_BY_SIDE_MIN_WIDTH: u16 = 72;
@@ -361,6 +362,7 @@ fn render_settings(f: &mut Frame, screen: Rect, v: &ViewState) {
             Style::default().fg(Color::Red),
         ),
         Some(_) if v.ui.mode == Mode::Editing => Line::styled(" Enter applies the new limit immediately.", dim()),
+        Some(_) if v.ui.mode == Mode::Choosing => Line::styled(" Enter applies the light mode immediately.", dim()),
         Some(_) => Line::styled(" Changes apply immediately.", dim()),
         None => Line::styled(
             " Not connected: settings cannot be changed.",
@@ -368,6 +370,66 @@ fn render_settings(f: &mut Frame, screen: Rect, v: &ViewState) {
         ),
     });
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    if let (Mode::Choosing, Some(menu)) = (v.ui.mode, v.ui.menu) {
+        render_light_menu(f, screen, area, menu);
+    }
+}
+
+fn light_symbol(m: LedMode) -> &'static str {
+    match m {
+        LedMode::Off => "○",
+        LedMode::Dim => "◐",
+        LedMode::Bright => "●",
+        LedMode::Sos => "⚠",
+        LedMode::Unknown(_) => "?",
+    }
+}
+
+/// Dropdown next to the light row: the four modes, a cursor, and a note on the current one.
+fn render_light_menu(f: &mut Frame, screen: Rect, overlay: Rect, menu: Menu) {
+    let light_row = SettingKind::ALL
+        .iter()
+        .position(|k| *k == SettingKind::Light)
+        .unwrap_or(0) as u16;
+    let wanted = Rect {
+        x: overlay.x + 20,
+        y: overlay.y + 1 + light_row,
+        width: 24,
+        height: LedMode::ALL.len() as u16 + 2,
+    };
+    let area = wanted.intersection(screen);
+    if area.width < 3 || area.height < 3 {
+        return;
+    }
+    f.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(" Light ")
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let lines: Vec<Line> = LedMode::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &mode)| {
+            let selected = i == menu.index;
+            let style = if selected {
+                bold().fg(Color::Yellow)
+            } else {
+                Style::default()
+            };
+            let mut spans = vec![
+                Span::styled(if selected { " ▶ " } else { "   " }, style),
+                // `LedMode`'s Display ignores width, so pad the string itself.
+                Span::styled(format!("{} {:<8}", light_symbol(mode), mode.to_string()), style),
+            ];
+            if menu.current == Some(mode) {
+                spans.push(Span::styled("current", dim()));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_header(f: &mut Frame, area: Rect, v: &ViewState, wall: DateTime<Local>) {
@@ -407,6 +469,7 @@ fn key_hints(mode: Mode) -> Vec<Span<'static>> {
     let hints: &[(&str, &str)] = match mode {
         Mode::Normal => &[("s", " settings  "), ("q", " quit ")],
         Mode::Settings => &[("↑↓", " select  "), ("Enter", " change  "), ("Esc", " close ")],
+        Mode::Choosing => &[("↑↓", " select  "), ("Enter", " apply  "), ("Esc", " cancel ")],
         Mode::Editing => &[
             ("←→", " adjust  "),
             ("⇧", " ±5  "),
@@ -1135,6 +1198,59 @@ mod tests {
         for (w, h) in [(80, 24), (46, 12), (30, 8), (20, 5), (10, 3), (1, 1)] {
             let _ = draw_sized(&v, w, h);
         }
+    }
+
+    fn choosing_state(index: usize, current: Option<LedMode>) -> ViewState {
+        let mut v = real_device_state();
+        v.ui.mode = Mode::Choosing;
+        v.ui.selected = 2; // light
+        v.ui.menu = Some(Menu { index, current });
+        v
+    }
+
+    #[test]
+    fn light_menu_lists_every_mode_with_cursor_and_current_marker() {
+        let out = draw_sized(&choosing_state(3, Some(LedMode::Dim)), 110, 32);
+        for want in ["Light", "○ off", "◐ dim", "● bright", "⚠ sos"] {
+            assert!(out.contains(want), "missing {want:?} in:\n{out}");
+        }
+        assert!(out.contains("▶ ⚠ sos"), "{out}"); // cursor on sos
+        assert!(!out.contains("▶ ◐ dim"), "{out}");
+        // The "current" note sits on the dim row only.
+        let current_rows: Vec<&str> = out.lines().filter(|l| l.contains("current")).collect();
+        assert_eq!(current_rows.len(), 1, "{out}");
+        assert!(current_rows[0].contains("dim"), "{current_rows:?}");
+        assert!(
+            !out.contains("dimcurrent") && current_rows[0].contains("dim  "),
+            "{out}"
+        );
+        // The footer explains the menu keys, and the overlay stays visible behind it.
+        assert!(out.contains("Enter apply") && out.contains("Esc cancel"), "{out}");
+        assert!(out.contains("Settings") && out.contains("charge limit"), "{out}");
+    }
+
+    #[test]
+    fn light_menu_without_a_known_current_mode_has_no_marker() {
+        let out = draw_sized(&choosing_state(0, None), 110, 32);
+        assert!(out.contains("▶ ○ off"), "{out}");
+        assert!(!out.contains("current"), "{out}");
+    }
+
+    #[test]
+    fn light_menu_is_not_drawn_in_other_modes() {
+        let mut v = choosing_state(1, Some(LedMode::Dim));
+        v.ui.mode = Mode::Settings;
+        let out = draw_sized(&v, 110, 32);
+        assert!(!out.contains("◐ dim") && !out.contains("⚠ sos"), "{out}");
+    }
+
+    #[test]
+    fn light_menu_survives_tiny_terminals() {
+        let v = choosing_state(2, Some(LedMode::Bright));
+        for (w, h) in [(80, 24), (60, 14), (46, 12), (30, 8), (20, 5), (10, 3), (1, 1)] {
+            let _ = draw_sized(&v, w, h);
+        }
+        assert!(draw_sized(&v, 80, 24).contains("▶ ● bright"));
     }
 
     #[test]

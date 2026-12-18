@@ -16,6 +16,23 @@ pub enum Mode {
     Settings,
     /// Editing a numeric limit (see [`UiState::edit`]).
     Editing,
+    /// Choosing a light mode from a list (see [`UiState::menu`]).
+    Choosing,
+}
+
+/// The light-mode menu opened from the Settings overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Menu {
+    /// Cursor position in [`LedMode::ALL`].
+    pub index: usize,
+    /// The mode the device reports now, if it is one of the four.
+    pub current: Option<LedMode>,
+}
+
+impl Menu {
+    pub fn selected(&self) -> LedMode {
+        LedMode::ALL[self.index % LedMode::ALL.len()]
+    }
 }
 
 /// A limit being edited in the overlay.
@@ -36,6 +53,7 @@ pub struct UiState {
     /// Index into [`SettingKind::ALL`].
     pub selected: usize,
     pub edit: Option<Edit>,
+    pub menu: Option<Menu>,
 }
 
 impl UiState {
@@ -74,9 +92,8 @@ fn enter_action(kind: SettingKind, status: &Status) -> Action {
             Some(on) => Setting::AcOutput(!on),
             None => return Action::Toast(Toast::err("AC output state unknown; cannot toggle")),
         },
-        SettingKind::Light => Setting::Light(status.led_mode.unwrap_or(LedMode::Off).next()),
-        // Limits are edited with a value editor (see `start_edit`), not toggled.
-        SettingKind::ChargeLimit | SettingKind::DischargeLimit => return Action::None,
+        // Light and the limits open their own pickers (`start_menu`, `start_edit`), not toggled.
+        SettingKind::Light | SettingKind::ChargeLimit | SettingKind::DischargeLimit => return Action::None,
     };
     match setting.validate(status) {
         Ok(()) => Action::Apply(setting),
@@ -104,6 +121,44 @@ fn start_edit(ui: &mut UiState, kind: SettingKind, status: &Status) -> Action {
         error: None,
     });
     ui.mode = Mode::Editing;
+    Action::None
+}
+
+/// Open the light-mode menu with the cursor on the mode the device reports now.
+fn start_menu(ui: &mut UiState, status: &Status) -> Action {
+    let current = status.led_mode.filter(|m| LedMode::ALL.contains(m));
+    let index = current
+        .and_then(|m| LedMode::ALL.iter().position(|x| *x == m))
+        .unwrap_or(0);
+    ui.menu = Some(Menu { index, current });
+    ui.mode = Mode::Choosing;
+    Action::None
+}
+
+fn handle_menu_key(ui: &mut UiState, key: KeyEvent, ctx: &Context) -> Action {
+    let Some(menu) = ui.menu.as_mut() else {
+        ui.mode = Mode::Settings;
+        return Action::None;
+    };
+    let n = LedMode::ALL.len();
+    match key.code {
+        KeyCode::Esc => {
+            ui.menu = None;
+            ui.mode = Mode::Settings;
+        }
+        KeyCode::Up | KeyCode::Char('k') => menu.index = (menu.index + n - 1) % n,
+        KeyCode::Down | KeyCode::Char('j') => menu.index = (menu.index + 1) % n,
+        KeyCode::Enter => {
+            let mode = menu.selected();
+            ui.menu = None;
+            ui.mode = Mode::Settings;
+            if ctx.connected && ctx.status.is_some() {
+                return Action::Apply(Setting::Light(mode));
+            }
+            return Action::Toast(Toast::err("Not connected: cannot change settings"));
+        }
+        _ => {}
+    }
     Action::None
 }
 
@@ -202,16 +257,18 @@ pub fn handle_key(ui: &mut UiState, key: KeyEvent, ctx: &Context) -> Action {
                         return Action::Toast(Toast::err("Not connected: cannot change settings"));
                     };
                     let kind = ui.selected_kind();
-                    if matches!(kind, SettingKind::ChargeLimit | SettingKind::DischargeLimit) {
-                        return start_edit(ui, kind, status);
-                    }
-                    return enter_action(kind, status);
+                    return match kind {
+                        SettingKind::ChargeLimit | SettingKind::DischargeLimit => start_edit(ui, kind, status),
+                        SettingKind::Light => start_menu(ui, status),
+                        SettingKind::Dc12v | SettingKind::AcOutput => enter_action(kind, status),
+                    };
                 }
                 _ => {}
             }
             Action::None
         }
         Mode::Editing => handle_edit_key(ui, key, ctx),
+        Mode::Choosing => handle_menu_key(ui, key, ctx),
     }
 }
 
@@ -355,26 +412,143 @@ mod tests {
         );
     }
 
+    fn open_menu(st: &Status) -> UiState {
+        let mut ui = UiState {
+            mode: Mode::Settings,
+            selected: SettingKind::ALL.iter().position(|k| *k == SettingKind::Light).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(press_with(&mut ui, KeyCode::Enter, Some(st), true), Action::None);
+        assert_eq!(ui.mode, Mode::Choosing);
+        ui
+    }
+
+    fn menu_index(ui: &UiState) -> usize {
+        ui.menu.unwrap().index
+    }
+
     #[test]
-    fn enter_on_light_cycles_through_the_modes() {
+    fn enter_on_light_opens_a_menu_with_the_cursor_on_the_current_mode() {
         let st = full_status(); // dim
+        let ui = open_menu(&st);
+        let m = ui.menu.unwrap();
         assert_eq!(
-            enter_on(SettingKind::Light, Some(&st), true),
-            Action::Apply(Setting::Light(LedMode::Bright))
+            (m.index, m.current, m.selected()),
+            (1, Some(LedMode::Dim), LedMode::Dim)
         );
+        for (code, idx) in [(0, 0), (2, 2), (3, 3)] {
+            let st = status(DisplayPropertyUpload {
+                led_mode: Some(code),
+                ..Default::default()
+            });
+            assert_eq!(menu_index(&open_menu(&st)), idx);
+        }
+    }
+
+    #[test]
+    fn menu_starts_at_off_when_the_mode_is_unknown_or_unreported() {
         let none = status(DisplayPropertyUpload::default());
-        assert_eq!(
-            enter_on(SettingKind::Light, Some(&none), true),
-            Action::Apply(Setting::Light(LedMode::Dim))
-        );
-        let sos = status(DisplayPropertyUpload {
-            led_mode: Some(3),
+        let m = open_menu(&none).menu.unwrap();
+        assert_eq!((m.index, m.current), (0, None));
+        let odd = status(DisplayPropertyUpload {
+            led_mode: Some(9),
             ..Default::default()
         });
+        let m = open_menu(&odd).menu.unwrap();
+        assert_eq!((m.index, m.current), (0, None)); // unknown(9) is not one of the four
+    }
+
+    #[test]
+    fn menu_moves_and_wraps() {
+        let st = full_status(); // dim, index 1
+        let mut ui = open_menu(&st);
+        press_with(&mut ui, KeyCode::Down, Some(&st), true);
+        assert_eq!(menu_index(&ui), 2);
+        press_with(&mut ui, KeyCode::Char('j'), Some(&st), true);
+        press_with(&mut ui, KeyCode::Down, Some(&st), true);
+        assert_eq!(menu_index(&ui), 0); // wrapped past sos
+        press_with(&mut ui, KeyCode::Up, Some(&st), true);
+        assert_eq!(menu_index(&ui), 3); // wrapped back to sos
+        press_with(&mut ui, KeyCode::Char('k'), Some(&st), true);
+        assert_eq!(menu_index(&ui), 2);
+        // The cursor never changes what the device has.
+        assert_eq!(ui.menu.unwrap().current, Some(LedMode::Dim));
+    }
+
+    #[test]
+    fn enter_in_the_menu_applies_the_highlighted_mode() {
+        let st = full_status();
+        for (downs, want) in [
+            (0, LedMode::Dim),
+            (1, LedMode::Bright),
+            (2, LedMode::Sos),
+            (3, LedMode::Off),
+        ] {
+            let mut ui = open_menu(&st);
+            for _ in 0..downs {
+                press_with(&mut ui, KeyCode::Down, Some(&st), true);
+            }
+            assert_eq!(
+                press_with(&mut ui, KeyCode::Enter, Some(&st), true),
+                Action::Apply(Setting::Light(want))
+            );
+            assert_eq!((ui.mode, ui.menu), (Mode::Settings, None));
+        }
+    }
+
+    #[test]
+    fn any_mode_is_reachable_directly_without_passing_through_the_others() {
+        // The point of the menu: off -> sos is one selection, not three rotations.
+        let st = status(DisplayPropertyUpload {
+            led_mode: Some(0),
+            ..Default::default()
+        });
+        let mut ui = open_menu(&st);
+        press_with(&mut ui, KeyCode::Up, Some(&st), true); // wraps from off to sos
         assert_eq!(
-            enter_on(SettingKind::Light, Some(&sos), true),
-            Action::Apply(Setting::Light(LedMode::Off))
+            press_with(&mut ui, KeyCode::Enter, Some(&st), true),
+            Action::Apply(Setting::Light(LedMode::Sos))
         );
+    }
+
+    #[test]
+    fn esc_closes_the_menu_without_sending() {
+        let st = full_status();
+        let mut ui = open_menu(&st);
+        press_with(&mut ui, KeyCode::Down, Some(&st), true);
+        assert_eq!(press_with(&mut ui, KeyCode::Esc, Some(&st), true), Action::None);
+        assert_eq!((ui.mode, ui.menu), (Mode::Settings, None));
+    }
+
+    #[test]
+    fn q_does_not_quit_the_menu_but_ctrl_c_does() {
+        let st = full_status();
+        let mut ui = open_menu(&st);
+        assert_eq!(press_with(&mut ui, KeyCode::Char('q'), Some(&st), true), Action::None);
+        assert_eq!(ui.mode, Mode::Choosing);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            handle_key(
+                &mut ui,
+                ctrl_c,
+                &Context {
+                    status: Some(&st),
+                    connected: true
+                }
+            ),
+            Action::Quit
+        );
+    }
+
+    #[test]
+    fn losing_the_session_while_the_menu_is_open_never_writes() {
+        let st = full_status();
+        let mut ui = open_menu(&st);
+        match press_with(&mut ui, KeyCode::Enter, Some(&st), false) {
+            Action::Toast(t) => assert!(!t.ok && t.text.contains("Not connected"), "{t:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!((ui.mode, ui.menu), (Mode::Settings, None));
     }
 
     #[test]
